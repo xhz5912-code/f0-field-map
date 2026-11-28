@@ -22,6 +22,14 @@
   .tag { display:inline-block; padding:2px 6px; border-radius:4px; font-size:11px; margin-right:4px; color:#fff; }
   .t-tj { background:#1677ff; } .t-jh { background:#fa8c16; } .t-ot { background:#52c41a; } .t-pd { background:#eb2f96; }
   .small { font-size:12px; color:#555; line-height:1.5; }
+  .map-link { display:inline-flex; align-items:center; min-height:36px; margin-right:12px; color:#1453a1; }
+  .location-heading { position:absolute; inset:0; }
+  .location-heading::before, .location-heading::after {
+    content:""; position:absolute; left:50%; transform:translateX(-50%);
+    clip-path:polygon(50% 0, 100% 100%, 50% 79%, 0 100%);
+  }
+  .location-heading::before { top:0; width:26px; height:20px; background:#fff; }
+  .location-heading::after { top:4px; width:18px; height:13px; background:#0052d6; }
   @media (max-width:650px) {
     body { flex-direction:column; }
     #map-panel { order:-1; flex:0 0 62%; }
@@ -60,13 +68,24 @@ L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scal
 const brandColor = (b) => b === '唐久' ? '#1677ff' : (b === '金虎' ? '#fa8c16' : (b.includes('待核') ? '#eb2f96' : '#52c41a'));
 const cards = document.getElementById('cards');
 
+function walkingRouteLink(lon, lat, name) {
+  const params = new URLSearchParams({
+    from: '', to: `${lon},${lat},${name.replaceAll(',', '，')}`,
+    mode: 'walk', callnative: '1', src: 'taiyuan-f0'
+  });
+  const href = `https://uri.amap.com/navigation?${params.toString().replaceAll('&', '&amp;')}`;
+  return `<a class="map-link walking-route" href="${href}" target="_blank" rel="noopener noreferrer">高德步行路线↗</a>`;
+}
+
 DATA.blocks.forEach(b => {
   const box = b.box;
+  const landmark = `${b.block_id} ${b.taxi_landmark}`;
+  const walkLink = walkingRouteLink(b.center_lon, b.center_lat, landmark);
   L.rectangle([[box.south, box.west], [box.north, box.east]], {
     color: '#cf1322', weight: 2, fillOpacity: 0.05
-  }).addTo(map).bindPopup(`<b>${b.block_id} ${b.district} · ${b.name}</b><br>场景：${b.scene}<br>冻结 F0：${b.total}家（种子 ${b.seed}）`);
+  }).addTo(map).bindPopup(`<b>${b.block_id} ${b.district} · ${b.name}</b><br>场景：${b.scene}<br>冻结 F0：${b.total}家（种子 ${b.seed}）<br>${walkLink}`);
 
-  const amapUrl = `https://uri.amap.com/marker?position=${b.center_lon},${b.center_lat}&name=${encodeURIComponent(b.block_id + ' ' + b.taxi_landmark)}`;
+  const amapUrl = `https://uri.amap.com/marker?position=${b.center_lon},${b.center_lat}&name=${encodeURIComponent(landmark)}`;
   const div = document.createElement('div');
   div.className = 'card';
   div.innerHTML = `
@@ -74,10 +93,13 @@ DATA.blocks.forEach(b => {
     <div class="small">
       场景：${b.scene} ｜ 种子：<code>${b.seed}</code><br>
       <b>冻结 F0：${b.total} 家</b>（唐久${b.tangjiu} / 金虎${b.jinhu} / 连锁单体${b.other} / 待核${b.pending}）<br>
-      <a href="${amapUrl}" target="_blank" onclick="event.stopPropagation()">高德打车落点↗</a>
+      <a class="map-link" href="${amapUrl}" target="_blank" rel="noopener noreferrer">高德打车落点↗</a>
+      ${walkLink}
     </div>
   `;
-  div.onclick = () => map.fitBounds([[box.south, box.west], [box.north, box.east]], {padding:[40,40]});
+  div.onclick = (event) => {
+    if (!event.target.closest('a')) map.fitBounds([[box.south, box.west], [box.north, box.east]], {padding:[40,40]});
+  };
   cards.appendChild(div);
 });
 
@@ -88,7 +110,7 @@ DATA.pois.forEach(p => {
     color: p.source_count >= 3 ? '#1f4e78' : col,
     fillColor: col, fillOpacity: 0.9, weight: p.source_count >= 2 ? 2 : 1
   }).addTo(map).bindPopup(
-    `<b>#${p.contact_order} · ${p.frame_id}</b><br><b>${p.name}</b><br>品牌：${p.brand} ｜ 状态：${p.status}<br>命中：${p.sources}<br>地址：${p.address}`
+    `<b>#${p.contact_order} · ${p.frame_id}</b><br><b>${p.name}</b><br>品牌：${p.brand} ｜ 状态：${p.status}<br>命中：${p.sources}<br>地址：${p.address}<br>${walkingRouteLink(p.lon_gcj02, p.lat_gcj02, p.name)}`
   );
 });
 
@@ -134,16 +156,128 @@ const locationPane = map.createPane('device-location');
 locationPane.style.zIndex = '450';
 locationPane.style.pointerEvents = 'none';
 const locationLayers = L.layerGroup().addTo(map);
+const headingIcon = L.divIcon({
+  className: 'location-heading-icon', iconSize: [56,56], iconAnchor: [28,28],
+  html: '<span class="location-heading" aria-hidden="true" hidden></span>'
+});
 let watchId = null;
 let locationDot;
 let accuracyCircle;
+let headingMarker;
+let compassListeners;
+let compassReading;
+let lastFix;
+let courseOrigin;
+let travelHeading = null;
+
+function compassHeading(reading) {
+  if (!reading) return null;
+  const screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
+  if (Number.isFinite(reading.webkitCompassHeading) && !(reading.webkitCompassAccuracy < 0)) {
+    return reading.webkitCompassHeading + screenAngle;
+  }
+  if (!reading.absolute || !Number.isFinite(reading.alpha)) return null;
+
+  const radians = Math.PI / 180;
+  const alpha = reading.alpha * radians;
+  const beta = (reading.beta ?? 0) * radians;
+  const gamma = (reading.gamma ?? 0) * radians;
+  const screenRotation = screenAngle * radians;
+  // 优先取屏幕上沿的朝向，手机接近竖直时平滑过渡到背面的朝向。
+  const topX = Math.sin(screenRotation);
+  const topY = Math.cos(screenRotation);
+  const topEast = Math.cos(gamma) * topX;
+  const topNorth = Math.cos(beta) * topY + Math.sin(beta) * Math.sin(gamma) * topX;
+  const backWeight = Math.max(0, 1 - Math.hypot(topEast, topNorth) / 0.35);
+  const x = topEast - backWeight * Math.sin(gamma);
+  const y = topNorth + backWeight * Math.sin(beta) * Math.cos(gamma);
+  if (Math.hypot(x, y) < 0.15) return null;
+  return (Math.atan2(x, y) - alpha) / radians;
+}
+
+function updateTravelHeading(fix, reportedHeading) {
+  if (!courseOrigin || fix.timestamp - courseOrigin.timestamp > 30000) {
+    courseOrigin = fix;
+    travelHeading = null;
+  }
+  if (Number.isFinite(reportedHeading)) {
+    travelHeading = reportedHeading;
+    courseOrigin = fix;
+    return;
+  }
+  // 判断位移时避开两次定位的精度圈重叠造成的漂移。
+  const start = courseOrigin;
+  if (start.point.distanceTo(fix.point) >= Math.max(8, start.accuracy + fix.accuracy)) {
+    const radians = Math.PI / 180;
+    const startLat = start.point.lat * radians;
+    const endLat = fix.point.lat * radians;
+    const deltaLon = (fix.point.lng - start.point.lng) * radians;
+    const east = Math.sin(deltaLon) * Math.cos(endLat);
+    const north = Math.cos(startLat) * Math.sin(endLat) - Math.sin(startLat) * Math.cos(endLat) * Math.cos(deltaLon);
+    travelHeading = Math.atan2(east, north) / radians;
+    courseOrigin = fix;
+  } else if (fix.timestamp - start.timestamp > 10000) {
+    travelHeading = null;
+  }
+}
+
+function drawHeading() {
+  const arrow = headingMarker?.getElement()?.firstElementChild;
+  if (!arrow) return;
+  const heading = lastFix ? compassHeading(compassReading) ?? travelHeading : null;
+  arrow.hidden = heading === null;
+  if (!arrow.hidden) {
+    const degrees = (Math.round(heading) % 360 + 360) % 360;
+    arrow.style.transform = `rotate(${degrees}deg)`;
+  }
+}
+
+async function startCompass() {
+  if (!window.DeviceOrientationEvent) return;
+  compassListeners = new AbortController();
+  const {signal} = compassListeners;
+  if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try {
+      if (await DeviceOrientationEvent.requestPermission(true) !== 'granted') return;
+    } catch {
+      return;
+    }
+  }
+  const acceptCompass = (event) => {
+    if (!event.absolute && !Number.isFinite(event.webkitCompassHeading)) return;
+    compassReading = event;
+    drawHeading();
+  };
+  window.addEventListener('deviceorientationabsolute', acceptCompass, {signal});
+  window.addEventListener('deviceorientation', acceptCompass, {signal});
+  screen.orientation?.addEventListener('change', drawHeading, {signal});
+}
+
+document.addEventListener('click', (event) => {
+  const link = event.target.closest?.('a.walking-route');
+  if (!link || !lastFix || Date.now() - lastFix.timestamp > 30000 || lastFix.accuracy > 80) return;
+  // 仅在点选路线时将可用的当前位置交给高德作为起点。
+  const href = link.href;
+  const route = new URL(href);
+  const {lat, lng} = lastFix.point;
+  route.searchParams.set('from', `${lng.toFixed(6)},${lat.toFixed(6)},当前位置`);
+  link.href = route.href;
+  setTimeout(() => { link.href = href; }, 0);
+}, true);
 
 function stopLocation(message) {
   navigator.geolocation.clearWatch(watchId);
   watchId = null;
+  compassListeners?.abort();
+  compassListeners = undefined;
+  compassReading = undefined;
+  lastFix = undefined;
+  courseOrigin = undefined;
+  travelHeading = null;
   locationLayers.clearLayers();
   locationDot = undefined;
   accuracyCircle = undefined;
+  headingMarker = undefined;
   locationButton.textContent = '定位我';
   locationStatus.textContent = message;
 }
@@ -160,18 +294,23 @@ locationButton.addEventListener('click', () => {
 
   locationButton.textContent = '停止定位';
   locationStatus.textContent = '正在获取位置…';
-  const activeWatch = navigator.geolocation.watchPosition(({coords}) => {
+  const activeWatch = navigator.geolocation.watchPosition(({coords, timestamp}) => {
     if (watchId !== activeWatch) return;
-    const point = wgs84ToGcj02(coords.latitude, coords.longitude);
+    const point = L.latLng(wgs84ToGcj02(coords.latitude, coords.longitude));
+    lastFix = {point, accuracy:coords.accuracy, timestamp};
+    updateTravelHeading(lastFix, coords.heading);
     if (locationDot) {
       accuracyCircle.setLatLng(point).setRadius(coords.accuracy);
       locationDot.setLatLng(point);
+      headingMarker.setLatLng(point);
     } else {
       const style = {pane:'device-location', interactive:false};
       accuracyCircle = L.circle(point, {...style, radius:coords.accuracy, color:'#0052d6', weight:1, fillOpacity:0.12}).addTo(locationLayers);
       locationDot = L.circleMarker(point, {...style, radius:8, color:'#fff', weight:3, fillColor:'#0052d6', fillOpacity:1}).addTo(locationLayers);
+      headingMarker = L.marker(point, {...style, keyboard:false, icon:headingIcon}).addTo(locationLayers);
       map.fitBounds(accuracyCircle.getBounds(), {padding:[32,32], maxZoom:17});
     }
+    drawHeading();
     const message = `蓝点为当前位置 · 精度约 ${Math.ceil(coords.accuracy)} 米`;
     if (locationStatus.textContent !== message) locationStatus.textContent = message;
   }, (error) => {
@@ -183,11 +322,16 @@ locationButton.addEventListener('click', () => {
       return;
     }
     const reason = error.code === 3 ? '定位超时' : '暂时无法获取位置';
+    lastFix = undefined;
+    courseOrigin = undefined;
+    travelHeading = null;
+    drawHeading();
     locationStatus.textContent = locationDot
       ? `${reason} · 蓝点为上次位置`
       : `${reason}，仍在等待。请确认系统定位已开启。`;
   }, {enableHighAccuracy:true, timeout:20000, maximumAge:5000});
   watchId = activeWatch;
+  startCompass();
 });
 </script>
 </body>
